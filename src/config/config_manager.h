@@ -2,15 +2,17 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 class ConfigManager {
 public:
-    ConfigManager();
+    explicit ConfigManager(std::wstring path = L"");
 
     bool Load();
     bool Save() const;
 
     const std::wstring& path() const { return ini_path_; }
+    const std::wstring& error() const { return error_; }
 
     std::wstring device_path;
     unsigned short device_vid = 0;
@@ -35,10 +37,13 @@ public:
 
 private:
     std::wstring ini_path_;
+    mutable std::vector<unsigned char> loaded_bytes_;
+    bool loaded_ = false;
+    mutable std::wstring error_;
 
     std::wstring GetIniPath() const;
     static std::wstring ReadString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& def_value);
-    static void WriteString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& value);
+    static bool WriteString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& value);
     static unsigned int ReadUInt(const std::wstring& path, const std::wstring& section, const std::wstring& key, unsigned int def_value);
 };
 

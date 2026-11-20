@@ -10,6 +10,9 @@
 #include "config/config_manager.h"
 
 class CMainFrame : public CFrameWnd {
+#ifdef JOYSTICK_CONTRACT_TESTS
+    friend struct JoystickTestAccess;
+#endif
     native_tool_ui::BuildIdentityLabel build_identity_;
 public:
     CMainFrame() = default;
@@ -42,9 +45,10 @@ private:
     void UpdateSelectedDeviceDescriptorPreview();
     bool ConnectSelectedDevice();
     void HandleDisconnected(bool allow_reconnect);
+    void FinishDisconnect();
 
     void ApplyConfig();
-    void SaveConfig();
+    bool SaveConfig();
 
     CDeviceBar m_deviceBar;
     CRxPanel m_rxPanel;
@@ -56,7 +60,11 @@ private:
 
     HidScanInfo m_lastConnected;
     bool m_hasLastConnected = false;
-    DWORD m_lastRxTick = 0;
+    ULONGLONG m_lastRxTick = 0;
+    bool m_disconnecting = false;
+    bool m_allowReconnect = false;
+    bool m_closing = false;
+    bool m_settingsSaveFailed = false;
     UINT_PTR m_rxStatusTimer = 0;
     UINT_PTR m_reconnectTimer = 0;
     UINT_PTR m_startupScanTimer = 0;

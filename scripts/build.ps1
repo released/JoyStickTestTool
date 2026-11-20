@@ -16,6 +16,7 @@ if (-not $msbuild) {
     exit 1
 }
 
+& (Join-Path $PSScriptRoot "stop_target.ps1") -Target (Join-Path $PSScriptRoot "../build/JoyStickTestTool.exe")
 & $msbuild "JoyStickTestTool.sln" /p:Configuration=$Configuration /p:Platform=$Platform /m
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
@@ -30,21 +31,14 @@ if (Test-Path $exe) {
         exit 0
     }
 
-    $procName = [System.IO.Path]::GetFileNameWithoutExtension($exe)
-    $running = Get-Process -Name $procName -ErrorAction SilentlyContinue
-    if ($running) {
-        $running | Stop-Process -Force
-        Start-Sleep -Milliseconds 300
-    }
-
     $exePath = (Resolve-Path $exe).Path
     Start-Process -FilePath $exePath | Out-Null
     Start-Sleep -Milliseconds 800
-    $launched = Get-Process -Name $procName -ErrorAction SilentlyContinue
+    $launched = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exePath }
     if (-not $launched) {
         cmd /c start "" "$exePath" | Out-Null
         Start-Sleep -Milliseconds 800
-        $launched = Get-Process -Name $procName -ErrorAction SilentlyContinue
+        $launched = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exePath }
     }
 
     if ($launched) {

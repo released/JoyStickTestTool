@@ -49,28 +49,7 @@ bool IsJoystickOrGamepad(USHORT usage_page, USAGE usage) {
     return usage_page == 0x0001 && (usage == 0x0004 || usage == 0x0005);
 }
 
-int NormalizeToThousand(LONG raw, LONG min_value, LONG max_value) {
-    if (max_value <= min_value) {
-        return 500;
-    }
-    LONG clamped = raw;
-    if (clamped < min_value) {
-        clamped = min_value;
-    }
-    if (clamped > max_value) {
-        clamped = max_value;
-    }
-    const double ratio = static_cast<double>(clamped - min_value) /
-                         static_cast<double>(max_value - min_value);
-    int normalized = static_cast<int>(ratio * 1000.0 + 0.5);
-    if (normalized < 0) {
-        normalized = 0;
-    }
-    if (normalized > 1000) {
-        normalized = 1000;
-    }
-    return normalized;
-}
+
 
 LONG SignExtendIfNeeded(ULONG value, USHORT bit_size, LONG logical_min) {
     if (bit_size == 0 || bit_size >= 32 || logical_min >= 0) {
@@ -85,33 +64,7 @@ LONG SignExtendIfNeeded(ULONG value, USHORT bit_size, LONG logical_min) {
     return static_cast<LONG>(extended);
 }
 
-int PovToDegrees(LONG raw, LONG logical_min, LONG logical_max) {
-    if (logical_max <= logical_min) {
-        return -1;
-    }
 
-    const LONG span = logical_max - logical_min + 1;
-    if (span >= 4 && span <= 8) {
-        const LONG index = (raw - logical_min) % 8;
-        int degrees = static_cast<int>(index * 45);
-        if (degrees < 0) {
-            degrees += 360;
-        }
-        return degrees % 360;
-    }
-
-    int degrees = 0;
-    if (logical_max > 360) {
-        degrees = static_cast<int>(raw / 100);
-    } else {
-        degrees = static_cast<int>(raw);
-    }
-    degrees %= 360;
-    if (degrees < 0) {
-        degrees += 360;
-    }
-    return degrees;
-}
 
 const wchar_t* AxisName(USAGE usage) {
     switch (usage) {
@@ -130,28 +83,12 @@ const wchar_t* AxisName(USAGE usage) {
     }
 }
 
-std::wstring FormatBitLocation(ULONG bit_offset, USHORT bit_size) {
-    ULONG start_byte = bit_offset / 8;
-    ULONG start_bit = bit_offset % 8;
-    ULONG end_bit_offset = bit_offset + (bit_size > 0 ? static_cast<ULONG>(bit_size - 1) : 0);
-    ULONG end_byte = end_bit_offset / 8;
-    ULONG end_bit = end_bit_offset % 8;
 
-    wchar_t buffer[128] = {};
-    if (bit_size <= 1) {
-        swprintf_s(buffer, L"payload[%lu] bit%lu", start_byte, start_bit);
-    } else if (start_byte == end_byte) {
-        swprintf_s(buffer, L"payload[%lu] bit%lu..%lu", start_byte, start_bit, end_bit);
-    } else {
-        swprintf_s(buffer, L"payload[%lu] bit%lu -> payload[%lu] bit%lu", start_byte, start_bit, end_byte, end_bit);
-    }
-    return buffer;
-}
 
-std::wstring FormatMappingLine(const wchar_t* field_name, UCHAR report_id, ULONG bit_offset, USHORT bit_size) {
-    std::wstring loc = FormatBitLocation(bit_offset, bit_size);
+std::wstring FormatMappingLine(const wchar_t* field_name, UCHAR report_id, ULONG data_index, USHORT bit_size) {
     wchar_t buffer[256] = {};
-    swprintf_s(buffer, L"%-8ls : %ls (size=%u, RID=0x%02X)", field_name, loc.c_str(), static_cast<unsigned int>(bit_size), report_id);
+    swprintf_s(buffer, L"%-8ls : RID=0x%02X data-index=%lu size=%u (raw offset unavailable)",
+               field_name, report_id, data_index, static_cast<unsigned int>(bit_size));
     return buffer;
 }
 
@@ -212,25 +149,21 @@ bool HidDevice::ProbeJoystickDescriptor(const HidScanInfo& info,
     HidJoystickVisualState preview_state;
     const bool has_any = parser.axis_x_.present || parser.axis_y_.present || parser.axis_z_.present ||
                          parser.axis_rz_.present || parser.axis_hat_.present || !parser.button_usages_.empty();
-    preview_state.valid = has_any;
-    preview_state.x_present = parser.axis_x_.present;
+    preview_state.descriptor_only = has_any;
     preview_state.x_min = parser.axis_x_.logical_min;
     preview_state.x_max = parser.axis_x_.logical_max;
-    preview_state.y_present = parser.axis_y_.present;
     preview_state.y_min = parser.axis_y_.logical_min;
     preview_state.y_max = parser.axis_y_.logical_max;
-    preview_state.z_present = parser.axis_z_.present;
     preview_state.z_min = parser.axis_z_.logical_min;
     preview_state.z_max = parser.axis_z_.logical_max;
-    preview_state.rz_present = parser.axis_rz_.present;
     preview_state.rz_min = parser.axis_rz_.logical_min;
     preview_state.rz_max = parser.axis_rz_.logical_max;
-    preview_state.pov_present = parser.axis_hat_.present;
     preview_state.pov_min = parser.axis_hat_.logical_min;
     preview_state.pov_max = parser.axis_hat_.logical_max;
     preview_state.pov_centered = true;
     preview_state.pov_degrees = -1;
     preview_state.buttons.assign(parser.button_usages_.size(), 0);
+    preview_state.buttons_known.assign(parser.button_usages_.size(), 0);
 
     if (out_state) {
         *out_state = preview_state;
@@ -260,13 +193,6 @@ bool HidDevice::Open(const HidScanInfo& info, std::wstring* error) {
         return false;
     }
     HANDLE write_handle = OpenWriteHandle(info.device_path);
-    if (write_handle == INVALID_HANDLE_VALUE) {
-        CloseHandle(read_handle);
-        if (error) {
-            *error = L"Failed to open device (write).";
-        }
-        return false;
-    }
 
     read_handle_ = read_handle;
     write_handle_ = write_handle;
@@ -274,6 +200,12 @@ bool HidDevice::Open(const HidScanInfo& info, std::wstring* error) {
 
     if (HidD_GetPreparsedData(read_handle_, &preparsed_data_)) {
         BuildJoystickCaps();
+        if (hid_caps_.UsagePage != info.usage_page || hid_caps_.Usage != info.usage) {
+            Close();
+            if (error) *error = L"Device descriptor identity changed; scan again.";
+            return false;
+        }
+        info_.input_report_length = hid_caps_.InputReportByteLength;
     } else {
         ResetJoystickCaps();
     }
@@ -300,7 +232,7 @@ void HidDevice::Close() {
 }
 
 bool HidDevice::IsOpen() const {
-    return read_handle_ != INVALID_HANDLE_VALUE && write_handle_ != INVALID_HANDLE_VALUE;
+    return read_handle_ != INVALID_HANDLE_VALUE;
 }
 
 bool HidDevice::ReadInputReport(std::vector<unsigned char>* out_report, DWORD timeout_ms, std::wstring* error) {
@@ -316,9 +248,9 @@ bool HidDevice::ReadInputReport(std::vector<unsigned char>* out_report, DWORD ti
         }
         return false;
     }
-    if (info_.input_report_length == 0) {
+    if (info_.input_report_length < 2 || info_.input_report_length > joystick::kMaxReportBytes) {
         if (error) {
-            *error = L"Device has no input reports.";
+            *error = L"Unsupported input report length (2..4097 bytes required).";
         }
         return false;
     }
@@ -359,11 +291,20 @@ bool HidDevice::ReadInputReport(std::vector<unsigned char>* out_report, DWORD ti
 
     DWORD wait_result = WaitForSingleObject(overlapped.hEvent, timeout_ms);
     if (wait_result == WAIT_TIMEOUT) {
-        CancelIo(read_handle_);
+        CancelIoEx(read_handle_, &overlapped);
+        // Cancellation is asynchronous: retain the buffer/event until completion.
+        GetOverlappedResult(read_handle_, &overlapped, &bytes_read, TRUE);
         CloseHandle(overlapped.hEvent);
         if (error) {
             *error = L"Read timed out.";
         }
+        return false;
+    }
+    if (wait_result != WAIT_OBJECT_0) {
+        CancelIoEx(read_handle_, &overlapped);
+        GetOverlappedResult(read_handle_, &overlapped, &bytes_read, TRUE);
+        CloseHandle(overlapped.hEvent);
+        if (error) *error = L"Read wait failed.";
         return false;
     }
 
@@ -388,7 +329,7 @@ bool HidDevice::ReadInputReport(std::vector<unsigned char>* out_report, DWORD ti
 }
 
 bool HidDevice::WriteReport(const std::vector<unsigned char>& report, std::wstring* error) {
-    if (!IsOpen()) {
+    if (!IsOpen() || write_handle_ == INVALID_HANDLE_VALUE) {
         if (error) {
             *error = L"Device not open.";
         }
@@ -457,8 +398,9 @@ bool HidDevice::WriteReport(const std::vector<unsigned char>& report, std::wstri
             return false;
         }
         DWORD wait_result = WaitForSingleObject(overlapped.hEvent, 500);
-        if (wait_result == WAIT_TIMEOUT) {
-            CancelIo(write_handle_);
+        if (wait_result != WAIT_OBJECT_0) {
+            CancelIoEx(write_handle_, &overlapped);
+            GetOverlappedResult(write_handle_, &overlapped, &written, TRUE);
             CloseHandle(overlapped.hEvent);
             if (error) {
                 *error = L"Write timed out.";
@@ -494,9 +436,7 @@ bool HidDevice::DecodeJoystickState(const std::vector<unsigned char>& report, Hi
     if (!out_state) {
         return false;
     }
-    *out_state = HidJoystickVisualState{};
-
-    if (!preparsed_data_ || report.empty()) {
+    if (!preparsed_data_ || report.size() != hid_caps_.InputReportByteLength || report.empty()) {
         return false;
     }
 
@@ -506,8 +446,18 @@ bool HidDevice::DecodeJoystickState(const std::vector<unsigned char>& report, Hi
         return false;
     }
 
-    HidJoystickVisualState state;
-    state.valid = true;
+    HidJoystickVisualState state = *out_state;
+    state.descriptor_only = false;
+    state.stale = false;
+    // Other report IDs retain their last-known fields; failures on this ID invalidate them.
+    auto invalidate = [&](const AxisCapability& cap, bool& present) {
+        if (cap.present && cap.report_id == report[0]) present = false;
+    };
+    invalidate(axis_x_, state.x_present);
+    invalidate(axis_y_, state.y_present);
+    invalidate(axis_z_, state.z_present);
+    invalidate(axis_rz_, state.rz_present);
+    invalidate(axis_hat_, state.pov_present);
 
     LONG raw = 0;
     int norm = 500;
@@ -545,20 +495,26 @@ bool HidDevice::DecodeJoystickState(const std::vector<unsigned char>& report, Hi
         state.pov_min = axis_hat_.logical_min;
         state.pov_max = axis_hat_.logical_max;
 
-        if (raw == -1 || raw == 0xFFFF || raw < axis_hat_.logical_min || raw > axis_hat_.logical_max) {
+        if (raw < axis_hat_.logical_min || raw > axis_hat_.logical_max) {
             state.pov_centered = true;
             state.pov_degrees = -1;
         } else {
             state.pov_centered = false;
             state.pov_degrees = PovToDegrees(raw, axis_hat_.logical_min, axis_hat_.logical_max);
             if (state.pov_degrees < 0) {
-                state.pov_centered = true;
+                state.pov_present = false;
             }
         }
     }
 
     if (has_button_page_ && !button_usages_.empty()) {
-        state.buttons.assign(button_usages_.size(), 0);
+        if (state.buttons.size() != button_usages_.size()) {
+            state.buttons.assign(button_usages_.size(), 0);
+            state.buttons_known.assign(button_usages_.size(), 0);
+            state.button_ticks.assign(button_usages_.size(), 0);
+        }
+        state.buttons_known.resize(button_usages_.size(), 0);
+        state.button_ticks.resize(button_usages_.size(), 0);
 
         ULONG usage_length = 64;
         std::vector<USAGE> usages(usage_length);
@@ -566,14 +522,25 @@ bool HidDevice::DecodeJoystickState(const std::vector<unsigned char>& report, Hi
                                          preparsed_data_,
                                          reinterpret_cast<PCHAR>(const_cast<unsigned char*>(report.data())),
                                          static_cast<ULONG>(report.size()));
-        if (status == HIDP_STATUS_BUFFER_TOO_SMALL && usage_length > usages.size()) {
+        if (status == HIDP_STATUS_BUFFER_TOO_SMALL && usage_length > usages.size() && usage_length <= joystick::kMaxButtons) {
             usages.resize(usage_length);
             status = HidP_GetUsages(HidP_Input, 0x09, 0, usages.data(), &usage_length,
                                     preparsed_data_,
                                     reinterpret_cast<PCHAR>(const_cast<unsigned char*>(report.data())),
                                     static_cast<ULONG>(report.size()));
         }
-        if (status == HIDP_STATUS_SUCCESS) {
+        for (size_t b = 0; b < button_usages_.size(); ++b) {
+            bool matching = false;
+            for (const auto& cap : button_caps_) {
+                if (cap.usage == button_usages_[b] && cap.report_id == report[0]) matching = true;
+            }
+            if (matching) {
+                state.buttons_known[b] = status == HIDP_STATUS_SUCCESS ? 1 : 0;
+                if (status == HIDP_STATUS_SUCCESS) state.button_ticks[b] = GetTickCount64();
+                if (status == HIDP_STATUS_SUCCESS) state.buttons[b] = 0;
+            }
+        }
+        if (status == HIDP_STATUS_SUCCESS && usage_length <= usages.size()) {
             for (ULONG i = 0; i < usage_length; ++i) {
                 const USAGE usage = usages[i];
                 for (size_t b = 0; b < button_usages_.size(); ++b) {
@@ -585,7 +552,11 @@ bool HidDevice::DecodeJoystickState(const std::vector<unsigned char>& report, Hi
             }
         }
     }
-
+    state.valid = state.x_present || state.y_present || state.z_present || state.rz_present || state.pov_present ||
+        std::any_of(state.buttons_known.begin(), state.buttons_known.end(), [](unsigned char known) { return known != 0; });
+    const AxisCapability* axes[] = {&axis_x_, &axis_y_, &axis_z_, &axis_rz_, &axis_hat_};
+    const bool present[] = {state.x_present, state.y_present, state.z_present, state.rz_present, state.pov_present};
+    for (size_t i = 0; i < 5; ++i) if (present[i] && axes[i]->report_id == report[0]) state.axis_ticks[i] = GetTickCount64();
     *out_state = state;
     return true;
 }
@@ -625,6 +596,7 @@ void HidDevice::ResetJoystickCaps() {
     axis_hat_ = AxisCapability{};
     has_button_page_ = false;
     button_usages_.clear();
+    button_caps_.clear();
     mapping_lines_.clear();
 }
 
@@ -643,8 +615,14 @@ void HidDevice::BuildJoystickCaps() {
         mapping_lines_.push_back(L"(descriptor preview is limited to joystick/gamepad)");
         return;
     }
+    if (hid_caps_.NumberInputValueCaps > joystick::kMaxCapabilities ||
+        hid_caps_.NumberInputButtonCaps > joystick::kMaxCapabilities) {
+        mapping_lines_.push_back(L"(descriptor exceeds the 512-capability budget)");
+        return;
+    }
 
-    auto assign_axis = [this](USAGE usage, const HIDP_VALUE_CAPS& cap, ULONG bit_offset) {
+    auto assign_axis = [this](USAGE usage, const HIDP_VALUE_CAPS& cap, ULONG data_index) {
+        if (cap.BitSize == 0 || cap.BitSize > 32 || cap.LogicalMax <= cap.LogicalMin) return;
         AxisCapability* target = nullptr;
         switch (usage) {
         case 0x30:
@@ -675,7 +653,8 @@ void HidDevice::BuildJoystickCaps() {
         target->logical_min = cap.LogicalMin;
         target->logical_max = cap.LogicalMax;
         target->bit_size = cap.BitSize;
-        target->bit_offset = bit_offset;
+        target->data_index = data_index;
+        target->has_null = cap.HasNull != FALSE;
     };
 
     USHORT value_caps_length = hid_caps_.NumberInputValueCaps;
@@ -688,16 +667,15 @@ void HidDevice::BuildJoystickCaps() {
                     continue;
                 }
                 if (!cap.IsRange) {
-                    assign_axis(cap.NotRange.Usage, cap, cap.BitField);
+                    assign_axis(cap.NotRange.Usage, cap, cap.NotRange.DataIndex);
                     continue;
                 }
-                for (USAGE usage = cap.Range.UsageMin; usage <= cap.Range.UsageMax; ++usage) {
+                const USAGE supported[] = {0x30, 0x31, 0x32, 0x35, 0x39};
+                for (USAGE usage : supported) {
+                    if (usage < cap.Range.UsageMin || usage > cap.Range.UsageMax) continue;
                     ULONG usage_index = static_cast<ULONG>(usage - cap.Range.UsageMin);
-                    ULONG bit_offset = cap.BitField + usage_index * cap.BitSize;
-                    assign_axis(usage, cap, bit_offset);
-                    if (usage == 0xFFFF) {
-                        break;
-                    }
+                    ULONG data_index = cap.Range.DataIndexMin + usage_index;
+                    assign_axis(usage, cap, data_index);
                 }
             }
         }
@@ -711,7 +689,7 @@ void HidDevice::BuildJoystickCaps() {
             struct ButtonMapEntry {
                 USAGE usage = 0;
                 UCHAR report_id = 0;
-                ULONG bit_offset = 0;
+                ULONG data_index = 0;
             };
             std::vector<ButtonMapEntry> button_maps;
 
@@ -721,14 +699,18 @@ void HidDevice::BuildJoystickCaps() {
                     if (!cap.IsRange) {
                         const USAGE usage = cap.NotRange.Usage;
                         if (usage > 0) {
-                            button_maps.push_back(ButtonMapEntry{ usage, cap.ReportID, cap.BitField });
+                            if (button_maps.size() >= joystick::kMaxButtons) { ResetJoystickCaps(); return; }
+                            button_maps.push_back(ButtonMapEntry{ usage, cap.ReportID, cap.NotRange.DataIndex });
+                            button_caps_.push_back(ButtonCapability{ usage, cap.ReportID, cap.LinkCollection });
                         }
                         continue;
                     }
                     for (USAGE usage = cap.Range.UsageMin; usage <= cap.Range.UsageMax; ++usage) {
                         if (usage > 0) {
-                            ULONG bit_offset = cap.BitField + static_cast<ULONG>(usage - cap.Range.UsageMin);
-                            button_maps.push_back(ButtonMapEntry{ usage, cap.ReportID, bit_offset });
+                            if (button_maps.size() >= joystick::kMaxButtons) { ResetJoystickCaps(); return; }
+                            ULONG data_index = cap.Range.DataIndexMin + static_cast<ULONG>(usage - cap.Range.UsageMin);
+                            button_maps.push_back(ButtonMapEntry{ usage, cap.ReportID, data_index });
+                            button_caps_.push_back(ButtonCapability{ usage, cap.ReportID, cap.LinkCollection });
                         }
                         if (usage == 0xFFFF) {
                             break;
@@ -746,7 +728,7 @@ void HidDevice::BuildJoystickCaps() {
                               if (a.report_id != b.report_id) {
                                   return a.report_id < b.report_id;
                               }
-                              return a.bit_offset < b.bit_offset;
+                              return a.data_index < b.data_index;
                           });
 
                 for (const auto& entry : button_maps) {
@@ -775,7 +757,7 @@ void HidDevice::BuildJoystickCaps() {
                         if (usage != static_cast<USAGE>(i + 1)) {
                             label += L"(U" + std::to_wstring(usage) + L")";
                         }
-                        mapping_lines_.push_back(FormatMappingLine(label.c_str(), entry.report_id, entry.bit_offset, 1));
+                        mapping_lines_.push_back(FormatMappingLine(label.c_str(), entry.report_id, entry.data_index, 1));
                         break;
                     }
                 }
@@ -784,19 +766,19 @@ void HidDevice::BuildJoystickCaps() {
     }
 
     if (axis_x_.present) {
-        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_x_.usage), axis_x_.report_id, axis_x_.bit_offset, axis_x_.bit_size));
+        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_x_.usage), axis_x_.report_id, axis_x_.data_index, axis_x_.bit_size));
     }
     if (axis_y_.present) {
-        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_y_.usage), axis_y_.report_id, axis_y_.bit_offset, axis_y_.bit_size));
+        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_y_.usage), axis_y_.report_id, axis_y_.data_index, axis_y_.bit_size));
     }
     if (axis_z_.present) {
-        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_z_.usage), axis_z_.report_id, axis_z_.bit_offset, axis_z_.bit_size));
+        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_z_.usage), axis_z_.report_id, axis_z_.data_index, axis_z_.bit_size));
     }
     if (axis_rz_.present) {
-        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_rz_.usage), axis_rz_.report_id, axis_rz_.bit_offset, axis_rz_.bit_size));
+        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_rz_.usage), axis_rz_.report_id, axis_rz_.data_index, axis_rz_.bit_size));
     }
     if (axis_hat_.present) {
-        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_hat_.usage), axis_hat_.report_id, axis_hat_.bit_offset, axis_hat_.bit_size));
+        mapping_lines_.push_back(FormatMappingLine(AxisName(axis_hat_.usage), axis_hat_.report_id, axis_hat_.data_index, axis_hat_.bit_size));
     }
 
     if (mapping_lines_.empty()) {
@@ -845,7 +827,7 @@ bool HidDevice::DecodeAxisValue(const AxisCapability& cap,
                                 const std::vector<unsigned char>& report,
                                 LONG* out_raw,
                                 int* out_norm) const {
-    if (!cap.present || !preparsed_data_ || report.empty() || !out_raw || !out_norm) {
+    if (!cap.present || !preparsed_data_ || report.empty() || report[0] != cap.report_id || !out_raw || !out_norm) {
         return false;
     }
 
@@ -859,6 +841,8 @@ bool HidDevice::DecodeAxisValue(const AxisCapability& cap,
     }
 
     const LONG raw = SignExtendIfNeeded(value, cap.bit_size, cap.logical_min);
+    if (cap.usage != 0x39 && (raw < cap.logical_min || raw > cap.logical_max)) return false;
+    if (cap.usage == 0x39 && !cap.has_null && (raw < cap.logical_min || raw > cap.logical_max)) return false;
     *out_raw = raw;
     *out_norm = NormalizeToThousand(raw, cap.logical_min, cap.logical_max);
     return true;

@@ -143,6 +143,9 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
+    <ClCompile Include="src\core\joystick_state.cpp" />
+    <ClCompile Include="src\core\rx_capture.cpp" />
+    <ClCompile Include="src\ui\joystick_paint.cpp" />
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app.cpp" />
     <ClCompile Include="src\config\config_manager.cpp" />
@@ -160,6 +163,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ClInclude Include="src\core\joystick_state.h" />
+    <ClInclude Include="src\core\rx_capture.h" />
     <ClInclude Include="src\app.h" />
     <ClInclude Include="src\config\config_manager.h" />
     <ClInclude Include="src\hid\hid_device.h" />

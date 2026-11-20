@@ -34,24 +34,26 @@ std::string WideToUtf8(const std::wstring& text) {
 
 }
 
-RxLogger::RxLogger() : enabled_(false), file_handle_(nullptr) {}
+RxLogger::RxLogger(std::wstring directory, uint64_t max_bytes, size_t max_files)
+    : enabled_(false), file_handle_(nullptr), directory_(std::move(directory)), max_bytes_(max_bytes), max_files_(max_files) {}
 
 RxLogger::~RxLogger() {
     Close();
 }
 
-void RxLogger::Enable(bool enable) {
+bool RxLogger::Enable(bool enable, std::wstring* error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (enable && reset_requested_.exchange(false)) { total_bytes_ = 0; created_files_ = 0; }
     if (enable == enabled_) {
-        return;
+        return true;
     }
     enabled_ = enable;
     if (!enabled_) {
         CloseLocked();
     } else {
-        std::wstring error;
-        OpenNewFileLocked(&error);
+        if (!OpenNewFileLocked(error)) { enabled_ = false; return false; }
     }
+    return true;
 }
 
 void RxLogger::Close() {
@@ -64,17 +66,23 @@ void RxLogger::CloseLocked() {
         CloseHandle(static_cast<HANDLE>(file_handle_));
         file_handle_ = nullptr;
     }
+    written_bytes_ = 0;
 }
 
 std::wstring RxLogger::BuildFileName() const {
     SYSTEMTIME now = {};
     GetLocalTime(&now);
 
-    wchar_t name[64] = {};
-    swprintf_s(name, L"%04u%02u%02u_%02u%02u%02u_hid_rx.log",
-               now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    static std::atomic<unsigned long> serial{0};
+    wchar_t name[112] = {};
+    swprintf_s(name, L"%04u%02u%02u_%02u%02u%02u_%lu_%lu_hid_rx.log",
+               now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+               GetCurrentProcessId(), ++serial);
 
-    return GetModuleDirectory() + name;
+    std::wstring dir = directory_.empty() ? GetModuleDirectory() : directory_;
+    if (dir.empty()) return L"";
+    if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+    return dir + name;
 }
 
 bool RxLogger::OpenNewFile(std::wstring* error) {
@@ -84,10 +92,19 @@ bool RxLogger::OpenNewFile(std::wstring* error) {
 
 bool RxLogger::OpenNewFileLocked(std::wstring* error) {
     CloseLocked();
+    if (created_files_ >= max_files_ || total_bytes_ >= max_bytes_) {
+        if (error) *error = L"Recording stopped: session byte/file budget reached.";
+        return false;
+    }
 
-    file_path_ = BuildFileName();
-    HANDLE handle = CreateFileW(file_path_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        file_path_ = BuildFileName();
+        if (file_path_.empty()) break;
+        handle = CreateFileW(file_path_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) break;
+    }
     if (handle == INVALID_HANDLE_VALUE) {
         file_handle_ = nullptr;
         if (error) {
@@ -96,6 +113,7 @@ bool RxLogger::OpenNewFileLocked(std::wstring* error) {
         return false;
     }
     file_handle_ = handle;
+    ++created_files_;
     return true;
 }
 
@@ -110,16 +128,31 @@ bool RxLogger::WriteLine(const std::wstring& line, std::wstring* error) {
         }
     }
 
+    if (line.size() > 16384) {
+        if (error) *error = L"Recording stopped: line limit reached.";
+        enabled_ = false; CloseLocked(); return false;
+    }
     std::string utf8_line = WideToUtf8(line + L"\r\n");
+    if (utf8_line.empty() || total_bytes_ > max_bytes_ ||
+        utf8_line.size() > max_bytes_ - total_bytes_) {
+        if (error) *error = L"Recording stopped: log byte/line limit reached.";
+        enabled_ = false;
+        CloseLocked();
+        return false;
+    }
     DWORD written = 0;
     BOOL ok = WriteFile(static_cast<HANDLE>(file_handle_), utf8_line.data(),
                         static_cast<DWORD>(utf8_line.size()), &written, nullptr);
-    if (!ok) {
+    if (!ok || written != utf8_line.size()) {
         if (error) {
             *error = L"Failed to write log file.";
         }
+        enabled_ = false;
+        CloseLocked();
         return false;
     }
+    written_bytes_ += written;
+    total_bytes_ += written;
     return true;
 }
 

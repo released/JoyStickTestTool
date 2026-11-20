@@ -11,21 +11,30 @@
 
 #include "../hid/hid_device.h"
 #include "../log/logger.h"
+#include "../core/rx_capture.h"
+#include <memory>
 
 class CRxPanel : public CWnd {
+#ifdef JOYSTICK_CONTRACT_TESTS
+    friend struct JoystickTestAccess;
+#endif
 public:
     bool Create(CWnd* parent);
 
     void SetDevice(HidDevice* device);
-    void StartCapture();
+    bool StartCapture();
     void StopCapture();
+    bool IsCaptureStopped();
+    uint64_t Generation() const { return m_generation; }
+    uint64_t ReceivedCount() const { return m_received; }
+    ULONGLONG LastRxTick() const { return m_lastRxTick; }
+    const std::wstring& CaptureError() const { return m_captureError; }
     bool WaitForPayload(const std::vector<unsigned char>& payload, DWORD timeout_ms);
     bool GetLastPayload(std::vector<unsigned char>* out_payload);
     bool GetLastPayloadHex(std::wstring* out_text);
     bool GetLatestJoystickSummary(std::wstring* out_text);
     void SetDescriptorPreview(const HidJoystickVisualState& state,
                               const std::vector<std::wstring>& mapping_lines);
-    void LogTxLine(const std::wstring& line);
 
     bool IsLogEnabled() const;
     bool IsTimestampEnabled() const;
@@ -70,20 +79,10 @@ private:
     static const int kRowCount = 10;
     static const int kByteCount = 64;
 
-    static UINT RxThreadProc(LPVOID param);
-    UINT ThreadLoop();
-
     void LayoutControls(int cx, int cy);
     void UpdateGridControls();
     void ProcessPendingPayloads();
-    std::wstring FormatTimestamp() const;
-    std::array<unsigned char, 64> ExtractPayload(const std::vector<unsigned char>& report) const;
-    HidJoystickVisualState BuildLegacyVisualState(const std::array<unsigned char, 64>& payload) const;
-    std::vector<std::wstring> BuildLegacyMappingLines(const std::array<unsigned char, 64>& payload) const;
     std::wstring BuildJoystickSummary(const HidJoystickVisualState& state) const;
-    void AppendRow(const std::array<unsigned char, 64>& payload, const std::wstring& timestamp);
-    void UpdateLastPayload(const std::vector<unsigned char>& report);
-    void WriteDirectionalLogLine(const std::wstring& direction, const std::wstring& body, bool timestamped);
     void DrawJoystickVisualizer(CDC* dc, const CRect& area, const HidJoystickVisualState& state);
     void DrawRawMappingTable(CDC* dc, const CRect& area, const std::vector<std::wstring>& lines);
     bool CalcGamepadPanelRects(const CRect& area, CRect* out_panel, CRect* out_draw_area) const;
@@ -98,17 +97,18 @@ private:
     CRect m_visualRect;
     CRect m_mappingRect;
 
-    struct Row {
-        std::array<unsigned char, 64> data{};
-        std::wstring timestamp;
-        bool valid = false;
-    };
+    using Row = joystick::RawFrame;
     std::deque<Row> m_rows;
     std::array<std::array<CEdit, kByteCount>, kRowCount> m_cells;
     HidDevice* m_device;
-    CWinThread* m_thread;
-    std::atomic<bool> m_stopRequested;
-    RxLogger m_logger;
+    std::unique_ptr<joystick::RxCapture> m_capture;
+    std::shared_ptr<RxLogger> m_logger = std::make_shared<RxLogger>();
+    uint64_t m_generation = 0;
+    uint64_t m_received = 0;
+    ULONGLONG m_lastRxTick = 0;
+    bool m_captureStopping = true;
+    bool m_removalNotified = false;
+    std::wstring m_captureError;
     int m_rxState = RxIdle;
     bool m_cleared = false;
 
@@ -118,6 +118,8 @@ private:
     std::wstring m_lastJoystickSummary;
     HidJoystickVisualState m_lastVisualState;
     std::vector<std::wstring> m_lastRawMappingLines;
+    HidJoystickVisualState m_descriptorPreview;
+    std::vector<std::wstring> m_descriptorMapping;
     CFont m_uiFont;
     CFont m_monoFont;
     CToolTipCtrl m_tooltip;
@@ -139,8 +141,6 @@ private:
     int m_externalRowHeight = 0;
     int m_externalRowGap = 0;
     int m_rowGap = 6;
-    CRITICAL_SECTION m_pendingLock;
-    std::deque<std::array<unsigned char, 64>> m_pendingPayloads;
     std::atomic<bool> m_logEnabled{ false };
     std::atomic<bool> m_timestampEnabled{ false };
     bool m_swapDpadL3Enabled = true;

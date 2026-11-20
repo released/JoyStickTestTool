@@ -15,6 +15,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\core\joystick_state.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\core\rx_capture.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\ui\joystick_paint.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="src\main.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -47,6 +50,8 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\core\joystick_state.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\core\rx_capture.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\app.h">
       <Filter>Header Files</Filter>
     </ClInclude>

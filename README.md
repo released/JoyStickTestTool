@@ -1,4 +1,4 @@
-﻿# JoyStickTestTool
+# JoyStickTestTool
 
 Windows MFC tool for validating USB HID joystick/gamepad input reports.
 
@@ -19,7 +19,7 @@ Features:
   - `POV`
   - `Buttons 1-N` (dynamic)
 - Right-side gamepad icon panel (vector draw, no image file dependency) with live state highlighting
-- Raw byte to field mapping table from HID descriptor
+- Descriptor field mapping (report ID, data index and size; raw bit offsets unavailable)
 - `Show All HID` filter toggle
 - `Auto reconnect`
 - Optional RX log file with timestamp option
@@ -45,6 +45,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 Both scripts build `Release|x64` and (unless explicitly skipped) launch:
 - `build\JoyStickTestTool.exe`
 
+For a build without launch: scripts\build_release.bat -NoRun.
+
 App icon source:
 - `src\res\hid.ico` (embedded as `IDI_APP_ICON`) controls the icon shown in File Explorer, taskbar, and window top-left corner.
 
@@ -54,7 +56,7 @@ App icon source:
 2. Wait for `build\JoyStickTestTool.exe` to auto-launch.
 3. Click `Scan Device` if needed.
 4. Select a device in the combo box.
-5. Optional: toggle `Show All HID` if your target is filtered out.
+5. Optional: toggle `Show All HID` if the target is filtered out.
 6. Click `Connect`.
 7. Move stick / POV / buttons and verify:
    - visualizer updates
@@ -82,7 +84,7 @@ Note:
 - `Show All HID` disables this filter.
 - RX panel order:
   - Visualizer
-  - Raw Byte -> Field Mapping
+  - Descriptor Field Mapping
   - Log/Clear controls
   - RX grid
 - each RX row has a `Copy` button at the row end
@@ -116,10 +118,35 @@ Icon mapping details:
   - B5=`L1`, B6=`R1`, B7=`L2`, B8=`R2`
   - B9=`SELECT`, B10=`START`, B11=`L3`, B12=`R3`
 
+## Input State And Limits
+
+- Descriptor preview shows available controls without inventing samples. Unknown buttons use a `?` marker; unavailable axes and POV have no measured value.
+- Fields become stale after one second without a matching successful sample. Different report IDs retain separate freshness.
+- Empty or incomplete reports are rejected. Decode failures remain raw-only; byte-position guessing is not applied.
+- The RX grid shows the latest ten frames and up to 64 payload bytes per frame. Missing cells stay blank; `Copy` includes only displayed received bytes.
+- Larger supported reports show a truncation notice. Recording retains their complete payloads, up to 4096 bytes per report.
+- Automatic reconnect requires the same HID path, VID/PID and usage. A different path requires manual selection and connection, even for the same model.
+- Disconnect cancels the worker asynchronously and clears previous-session samples before another connection starts.
+
+## Architecture
+
+| Component | Responsibility |
+| --- | --- |
+| HID transport | Device handles, input reports and descriptor decoding |
+| Sample/session model | Field validity, freshness, identity and bounded snapshots |
+| Capture worker | Acquisition and recording, independent of window lifetime |
+| MFC panels | Controls, snapshot presentation and vector drawing |
+| Settings service | Compatible INI parsing and safe replacement |
+
 ## Logs
 
 When `Save to log` is checked, file is created in exe directory:
-- `YYYYMMDD_HHMMSS_hid_rx.log`
+- `YYYYMMDD_HHMMSS_PID_SERIAL_hid_rx.log`
+
+- Each explicit recording enable permits up to 64 MiB and 64 files across automatic reconnects. An I/O failure or exhausted quota stops recording, shows the reason in `Err` and unchecks `Save to log`.
+- Enabling `Save to log` again starts a fresh bounded quota; existing files are retained.
+- Display eviction/rejection counters distinguish presentation limits from accepted input.
+- File names include process and serial identifiers to prevent same-second overwrites.
 
 Line format:
 - no timestamp: `[RX] [..hex..]`
@@ -138,6 +165,8 @@ Saved settings:
 Note:
 - Some legacy TX-related keys may still exist in INI for compatibility, but current UI does not expose TX features.
 
+Settings are saved through a sibling staging file. Unknown keys are retained; an external newer edit or write failure preserves the previous file. A failed close-time save keeps the window open with an error; closing again exits without saving.
+
 ## Status Bar Behavior
 
 - Pane text includes `Conn`, `Err`, `RX`, `JOY`.
@@ -150,3 +179,5 @@ Note:
 For compiler cleanup, run `scripts/clean_mfc.bat`. EXE/INI/DLL files, data and logs
 are retained.
 
+
+Descriptor metadata follows [Microsoft HIDP_VALUE_CAPS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidpi/ns-hidpi-_hidp_value_caps); its BitField describes HID main-item flags, not a byte offset.

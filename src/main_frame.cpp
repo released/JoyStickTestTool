@@ -79,7 +79,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
 
     m_rxPanel.SetDevice(&m_device);
 
-    m_config.Load();
+    if (!m_config.Load()) UpdateErrorStatus(L"Settings unavailable or invalid; original file preserved.");
     ApplyConfig();
 
     m_deviceBar.SetConnected(false);
@@ -92,9 +92,11 @@ int CMainFrame::OnCreate(LPCREATESTRUCT lpCreateStruct) {
     if (!m_rxStatusTimer) {
         m_rxStatusTimer = SetTimer(kRxTimerId, 200, nullptr);
     }
+#ifndef JOYSTICK_CONTRACT_TESTS
     if (!m_startupScanTimer) {
         m_startupScanTimer = SetTimer(kStartupScanTimerId, 10, nullptr);
     }
+#endif
 
     return 0;
 }
@@ -158,12 +160,14 @@ LRESULT CMainFrame::OnDeviceBarAction(WPARAM wParam, LPARAM) {
     return 0;
 }
 
-LRESULT CMainFrame::OnRxEvent(WPARAM wParam, LPARAM) {
+LRESULT CMainFrame::OnRxEvent(WPARAM wParam, LPARAM generation) {
+    if (static_cast<uint64_t>(generation) != m_rxPanel.Generation() || m_disconnecting || !m_device.IsOpen()) return 0;
     int event = static_cast<int>(wParam);
     if (event == CRxPanel::RxCount) {
-        ++m_rxCount;
+        m_rxCount = m_rxPanel.ReceivedCount();
         UpdateRxCount(m_rxCount);
-        m_lastRxTick = GetTickCount();
+        m_lastRxTick = m_rxPanel.LastRxTick();
+        if (!m_rxPanel.CaptureError().empty()) UpdateErrorStatus(m_rxPanel.CaptureError());
         UpdateRxActivity();
 
         std::wstring joy_text;
@@ -171,26 +175,17 @@ LRESULT CMainFrame::OnRxEvent(WPARAM wParam, LPARAM) {
             UpdateJoyStatus(joy_text);
         }
     } else if (event == CRxPanel::RxDeviceRemoved) {
-        UpdateErrorStatus(L"Device removed.");
+        UpdateErrorStatus(m_rxPanel.CaptureError().empty() ? L"Device removed." : m_rxPanel.CaptureError());
         HandleDisconnected(true);
     }
     return 0;
 }
 
 void CMainFrame::OnClose() {
+    if (m_closing) return;
+    m_closing = true;
     HandleDisconnected(false);
-
-    if (m_rxStatusTimer) {
-        KillTimer(m_rxStatusTimer);
-        m_rxStatusTimer = 0;
-    }
-    if (m_startupScanTimer) {
-        KillTimer(m_startupScanTimer);
-        m_startupScanTimer = 0;
-    }
-
-    SaveConfig();
-    CFrameWnd::OnClose();
+    // Even an already-finished worker retires on the timer, not in WM_CLOSE.
 }
 
 void CMainFrame::InitStatusBar() {
@@ -322,7 +317,7 @@ void CMainFrame::UpdateRxActivity() {
         return;
     }
 
-    DWORD now = GetTickCount();
+    ULONGLONG now = GetTickCount64();
     if (m_lastRxTick == 0) {
         m_deviceBar.SetConnectionState(CDeviceBar::StateConnected);
         m_rxPanel.SetRxState(CRxPanel::RxIdle);
@@ -330,7 +325,7 @@ void CMainFrame::UpdateRxActivity() {
         return;
     }
 
-    DWORD elapsed = now - m_lastRxTick;
+    ULONGLONG elapsed = now - m_lastRxTick;
     if (elapsed <= 100) {
         m_deviceBar.SetConnectionState(CDeviceBar::StateRxActive);
         m_rxPanel.SetRxState(CRxPanel::RxReceiving);
@@ -339,6 +334,8 @@ void CMainFrame::UpdateRxActivity() {
         m_deviceBar.SetConnectionState(CDeviceBar::StateRxTimeout);
         m_rxPanel.SetRxState(CRxPanel::RxTimeout);
         UpdateConnectionStatus(L"RX Timeout");
+        std::wstring summary;
+        if (m_rxPanel.GetLatestJoystickSummary(&summary)) UpdateJoyStatus(summary);
     } else {
         m_deviceBar.SetConnectionState(CDeviceBar::StateConnected);
         m_rxPanel.SetRxState(CRxPanel::RxIdle);
@@ -398,6 +395,7 @@ void CMainFrame::UpdateSelectedDeviceDescriptorPreview() {
 }
 
 bool CMainFrame::ConnectSelectedDevice() {
+    if (m_disconnecting || m_closing || !m_rxPanel.IsCaptureStopped()) return false;
     const auto& devices = m_deviceBar.Devices();
     int index = m_deviceBar.SelectedIndex();
     if (index < 0 || index >= static_cast<int>(devices.size())) {
@@ -432,37 +430,64 @@ bool CMainFrame::ConnectSelectedDevice() {
     m_deviceBar.SetConnectionState(CDeviceBar::StateConnected);
     m_rxPanel.SetControlsEnabled(true);
     m_rxPanel.SetClearEnabled(false);
-    m_rxPanel.StartCapture();
+    if (!m_rxPanel.StartCapture()) {
+        UpdateErrorStatus(L"Failed to start capture.");
+        HandleDisconnected(false);
+        return false;
+    }
 
     StopReconnectTimer();
     return true;
 }
 
 void CMainFrame::HandleDisconnected(bool allow_reconnect) {
+    StopReconnectTimer();
+    m_disconnecting = true;
+    m_allowReconnect = allow_reconnect;
     m_rxPanel.StopCapture();
-    m_device.CancelPendingIo();
-    m_device.Close();
-
     m_deviceBar.SetConnected(false);
+    m_deviceBar.EnableWindow(FALSE);
+    UpdateConnectionStatus(L"Disconnecting...");
+    m_rxPanel.SetClearEnabled(false);
+}
+
+void CMainFrame::FinishDisconnect() {
+    if (!m_disconnecting || !m_rxPanel.IsCaptureStopped()) return;
+    m_device.Close();
+    m_disconnecting = false;
+    m_deviceBar.EnableWindow(TRUE);
     m_deviceBar.SetConnectionState(CDeviceBar::StateDisconnected);
     m_lastRxTick = 0;
 
     m_rxPanel.SetControlsEnabled(false);
     m_rxPanel.SetClearEnabled(true);
+    m_rxPanel.ClearData();
 
     UpdateConnectionStatus(L"Disconnected");
     UpdateJoyStatus(L"N/A");
-    UpdateSelectedDeviceDescriptorPreview();
+    // Keep cached descriptor metadata; a disconnect must not probe a removed device.
 
-    if (allow_reconnect && m_deviceBar.IsAutoReconnectEnabled()) {
+    if (!m_closing && m_allowReconnect && m_deviceBar.IsAutoReconnectEnabled()) {
         StartReconnectTimer();
     } else {
         StopReconnectTimer();
+    }
+    if (m_closing) {
+        if (!SaveConfig() && !m_settingsSaveFailed) {
+            m_settingsSaveFailed = true;
+            m_closing = false;
+            UpdateErrorStatus(L"Settings not saved; close again to exit without saving.");
+            return;
+        }
+        if (m_rxStatusTimer) { KillTimer(m_rxStatusTimer); m_rxStatusTimer = 0; }
+        if (m_startupScanTimer) { KillTimer(m_startupScanTimer); m_startupScanTimer = 0; }
+        CFrameWnd::OnClose();
     }
 }
 
 void CMainFrame::OnTimer(UINT_PTR nIDEvent) {
     if (nIDEvent == kRxTimerId) {
+        if (m_disconnecting) { FinishDisconnect(); return; }
         UpdateRxActivity();
     } else if (nIDEvent == kStartupScanTimerId) {
         if (m_startupScanTimer) {
@@ -483,15 +508,9 @@ void CMainFrame::OnTimer(UINT_PTR nIDEvent) {
         }
 
         m_deviceBar.ScanDevices();
-        if (m_hasLastConnected) {
-            if (!m_deviceBar.SelectByPathHash(m_lastConnected.path_hash)) {
-                m_deviceBar.SelectByVidPid(m_lastConnected.vendor_id, m_lastConnected.product_id);
-            }
-        } else {
-            RestoreDeviceSelection();
-        }
-
-        if (m_deviceBar.SelectedIndex() >= 0) {
+        if (m_hasLastConnected && m_deviceBar.SelectByPath(m_lastConnected.device_path)) {
+            const auto& selected = m_deviceBar.Devices()[static_cast<size_t>(m_deviceBar.SelectedIndex())];
+            if (!SameJoystickIdentity(selected, m_lastConnected)) return;
             ConnectSelectedDevice();
         }
     }
@@ -504,7 +523,7 @@ void CMainFrame::ApplyConfig() {
     m_rxPanel.SetTimestampEnabled(m_config.timestamp_enabled);
 }
 
-void CMainFrame::SaveConfig() {
+bool CMainFrame::SaveConfig() {
     if (m_hasLastConnected) {
         const auto& info = m_lastConnected;
         m_config.device_path = info.device_path;
@@ -530,5 +549,5 @@ void CMainFrame::SaveConfig() {
     m_config.log_enabled = m_rxPanel.IsLogEnabled();
     m_config.timestamp_enabled = m_rxPanel.IsTimestampEnabled();
 
-    m_config.Save();
+    return m_config.Save();
 }

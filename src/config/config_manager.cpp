@@ -1,8 +1,25 @@
 #include "config_manager.h"
 
 #include <windows.h>
+#include <mutex>
+#include <utility>
 
 namespace {
+
+bool ReadConfigBytes(const std::wstring& path, std::vector<unsigned char>* bytes) {
+    bytes->clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart <= 1024 * 1024;
+    if (ok) {
+        bytes->resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(file, bytes->data(), static_cast<DWORD>(bytes->size()), &read, nullptr) && read == bytes->size();
+    }
+    CloseHandle(file);
+    return ok;
+}
 
 std::wstring GetModuleDir() {
     wchar_t path[MAX_PATH] = {};
@@ -39,10 +56,11 @@ unsigned char ParseHexByte(const std::wstring& text, unsigned char def_value) {
 
 }
 
-ConfigManager::ConfigManager() : ini_path_(GetIniPath()) {}
+ConfigManager::ConfigManager(std::wstring path) : ini_path_(path.empty() ? GetIniPath() : std::move(path)) {}
 
 std::wstring ConfigManager::GetIniPath() const {
-    return GetModuleDir() + L"JoyStickTestTool.ini";
+    const auto directory = GetModuleDir();
+    return directory.empty() ? L"" : directory + L"JoyStickTestTool.ini";
 }
 
 std::wstring ConfigManager::ReadString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& def_value) {
@@ -52,8 +70,8 @@ std::wstring ConfigManager::ReadString(const std::wstring& path, const std::wstr
     return buffer;
 }
 
-void ConfigManager::WriteString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& value) {
-    WritePrivateProfileStringW(section.c_str(), key.c_str(), value.c_str(), path.c_str());
+bool ConfigManager::WriteString(const std::wstring& path, const std::wstring& section, const std::wstring& key, const std::wstring& value) {
+    return WritePrivateProfileStringW(section.c_str(), key.c_str(), value.c_str(), path.c_str()) != FALSE;
 }
 
 unsigned int ConfigManager::ReadUInt(const std::wstring& path, const std::wstring& section, const std::wstring& key, unsigned int def_value) {
@@ -61,7 +79,13 @@ unsigned int ConfigManager::ReadUInt(const std::wstring& path, const std::wstrin
 }
 
 bool ConfigManager::Load() {
-    ini_path_ = GetIniPath();
+    loaded_ = !ini_path_.empty() && ReadConfigBytes(ini_path_, &loaded_bytes_);
+    if (loaded_ && !loaded_bytes_.empty()) {
+        const bool utf16 = loaded_bytes_.size() >= 2 && loaded_bytes_[0] == 0xFF && loaded_bytes_[1] == 0xFE;
+        if (utf16) loaded_ = loaded_bytes_.size() % 2 == 0;
+        else for (unsigned char byte : loaded_bytes_) if (byte == 0 || (byte < 32 && byte != '\r' && byte != '\n' && byte != '\t')) loaded_ = false;
+    }
+    if (!loaded_) return false;
 
     device_path = ReadString(ini_path_, L"Device", L"Path", L"");
     device_vid = static_cast<unsigned short>(ReadUInt(ini_path_, L"Device", L"VID", 0));
@@ -88,29 +112,68 @@ bool ConfigManager::Load() {
 }
 
 bool ConfigManager::Save() const {
+    static std::mutex writers;
+    std::lock_guard<std::mutex> guard(writers);
+    error_.clear();
+    auto fail = [&](const wchar_t* stage) {
+        error_ = std::wstring(L"Settings ") + stage + L" failed (Win32 " + std::to_wstring(GetLastError()) + L").";
+        return false;
+    };
     std::wstring path = ini_path_.empty() ? GetIniPath() : ini_path_;
+    std::vector<unsigned char> current;
+    if (!loaded_ || path.empty() || !ReadConfigBytes(path, &current) || current != loaded_bytes_) return fail(L"revision check");
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return fail(L"path validation");
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempFileNameW(path.substr(0, slash).c_str(), L"jcf", 0, temp)) return fail(L"staging creation");
+    struct StagingCleanup { const wchar_t* path; ~StagingCleanup() { DeleteFileW(path); } } cleanup{temp};
+    HANDLE staging = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, 0, nullptr);
+    if (staging == INVALID_HANDLE_VALUE) return fail(L"staging open");
+    const unsigned char bom[] = {0xFF, 0xFE};
+    const auto* bytes = current.empty() ? bom : current.data();
+    const size_t size = current.empty() ? sizeof(bom) : current.size();
+    DWORD written = 0;
+    bool ok = WriteFile(staging, bytes, static_cast<DWORD>(size), &written, nullptr) && written == size;
+    ok = CloseHandle(staging) && ok;
+    if (!ok) return false;
+    path = temp;
 
-    WriteString(path, L"Device", L"Path", device_path);
-    WriteString(path, L"Device", L"VID", std::to_wstring(device_vid));
-    WriteString(path, L"Device", L"PID", std::to_wstring(device_pid));
-    WriteString(path, L"Device", L"PathHash", std::to_wstring(device_path_hash));
+    if (!WriteString(path, L"Device", L"Path", device_path)) return false;
+    if (!WriteString(path, L"Device", L"VID", std::to_wstring(device_vid))) return false;
+    if (!WriteString(path, L"Device", L"PID", std::to_wstring(device_pid))) return false;
+    if (!WriteString(path, L"Device", L"PathHash", std::to_wstring(device_path_hash))) return false;
 
-    WriteString(path, L"Scheduler", L"IntervalEnabled", interval_enabled ? L"1" : L"0");
-    WriteString(path, L"Scheduler", L"IntervalMs", std::to_wstring(interval_ms));
+    if (!WriteString(path, L"Scheduler", L"IntervalEnabled", interval_enabled ? L"1" : L"0")) return false;
+    if (!WriteString(path, L"Scheduler", L"IntervalMs", std::to_wstring(interval_ms))) return false;
 
-    WriteString(path, L"Report", L"ReportID", ToHexByte(report_id));
+    if (!WriteString(path, L"Report", L"ReportID", ToHexByte(report_id))) return false;
 
-    WriteString(path, L"TX", L"HandshakeEnabled", handshake_enabled ? L"1" : L"0");
-    WriteString(path, L"TX", L"HandshakeTimeout", std::to_wstring(handshake_timeout_ms));
-    WriteString(path, L"TX", L"HandshakeRetryCount", std::to_wstring(handshake_retry_count));
-    WriteString(path, L"TX", L"LimitEnabled", limit_enabled ? L"1" : L"0");
-    WriteString(path, L"TX", L"LimitCount", std::to_wstring(limit_count));
-    WriteString(path, L"TX", L"EchoModeEnabled", echo_mode_enabled ? L"1" : L"0");
-    WriteString(path, L"TX", L"HandshakeModeEnabled", handshake_mode_enabled ? L"1" : L"0");
+    if (!WriteString(path, L"TX", L"HandshakeEnabled", handshake_enabled ? L"1" : L"0")) return false;
+    if (!WriteString(path, L"TX", L"HandshakeTimeout", std::to_wstring(handshake_timeout_ms))) return false;
+    if (!WriteString(path, L"TX", L"HandshakeRetryCount", std::to_wstring(handshake_retry_count))) return false;
+    if (!WriteString(path, L"TX", L"LimitEnabled", limit_enabled ? L"1" : L"0")) return false;
+    if (!WriteString(path, L"TX", L"LimitCount", std::to_wstring(limit_count))) return false;
+    if (!WriteString(path, L"TX", L"EchoModeEnabled", echo_mode_enabled ? L"1" : L"0")) return false;
+    if (!WriteString(path, L"TX", L"HandshakeModeEnabled", handshake_mode_enabled ? L"1" : L"0")) return false;
 
-    WriteString(path, L"RX", L"LogEnabled", log_enabled ? L"1" : L"0");
-    WriteString(path, L"RX", L"TimestampEnabled", timestamp_enabled ? L"1" : L"0");
+    if (!WriteString(path, L"RX", L"LogEnabled", log_enabled ? L"1" : L"0")) return false;
+    if (!WriteString(path, L"RX", L"TimestampEnabled", timestamp_enabled ? L"1" : L"0")) return false;
 
+    // The profile API returns zero for a cache flush as well as for failure.
+    // Validate the staged file below rather than interpreting that as a write result.
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    HANDLE ready = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (ready == INVALID_HANDLE_VALUE) return fail(L"staged output open");
+    ok = FlushFileBuffers(ready) != FALSE;
+    ok = CloseHandle(ready) && ok;
+    if (!ok) return false;
+    std::vector<unsigned char> rechecked;
+    std::vector<unsigned char> prepared;
+    if (!ReadConfigBytes(path, &prepared)) return fail(L"staged output read");
+    if (!ReadConfigBytes(ini_path_, &rechecked) || rechecked != loaded_bytes_) return fail(L"final revision check");
+    if (!MoveFileExW(path.c_str(), ini_path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return fail(L"atomic replacement");
+    // Refresh the accepted baseline only after the replacement succeeds.
+    loaded_bytes_ = std::move(prepared);
     return true;
 }
 
